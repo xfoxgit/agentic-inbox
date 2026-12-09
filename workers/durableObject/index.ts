@@ -11,18 +11,8 @@ import { Folders } from "../../shared/folders";
 import type { Env } from "../types";
 import { toLikePattern } from "../lib/sql-patterns";
 import { applyMigrations, mailboxMigrations } from "./migrations";
-
-/**
- * SQL expression to normalize email subjects by stripping common
- * reply/forward prefixes (Re:, Fwd:, FW:, AW:, WG:, Réf:, SV:).
- * Used for conversation grouping. Hardcoded to the `subject` column.
- */
-const NORMALIZED_SUBJECT_SQL = `LOWER(TRIM(
-	REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
-		LOWER(subject),
-		'aw: ', ''), 'wg: ', ''), 'réf: ', ''), 'sv: ', ''),
-		're: ', ''), 'fwd: ', ''), 'fw: ', '')
-))`;
+import { updateDraftHeaders, type DraftChanges } from "./drafts";
+import { COUNT_CONVERSATIONS, LIST_CONVERSATIONS, FIND_REFERENCED_THREAD } from "./conversations";
 
 const ALLOWED_SORT_COLUMNS = [
 	"id",
@@ -226,151 +216,8 @@ export class MailboxDO extends DurableObject<Env> {
 
 		const offset = (page - 1) * limit;
 
-		// Thread grouping strategy:
-		// For DRAFT folder: group by in_reply_to (the email being replied to).
-		//   This ensures reply-drafts to different emails stay separate, even if
-		//   they share a thread_id or subject. New drafts (no in_reply_to) each
-		//   get their own group via their unique id.
-		// For other folders:
-		//   1. Primary: group by thread_id (from email threading headers)
-		//   2. Fallback: group by normalized subject (strips Re:/Fwd:/FW: prefixes)
-		//      for legacy emails that lack threading headers (thread_id IS NULL).
-		const isDraftFolder = folder === Folders.DRAFT;
-
-		if (isDraftFolder) {
-			const result = this.ctx.storage.sql.exec(
-				`WITH
-				folder_emails AS (
-					SELECT *,
-						COALESCE(in_reply_to, id) as draft_group_key
-					FROM emails
-					WHERE folder_id = (SELECT id FROM folders WHERE name = ?1 OR id = ?1 LIMIT 1)
-				),
-				draft_stats AS (
-					SELECT
-						draft_group_key,
-						COUNT(*) as thread_count,
-						SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END) as thread_unread_count,
-						GROUP_CONCAT(DISTINCT sender) as participants
-					FROM folder_emails
-					GROUP BY draft_group_key
-				),
-				latest_per_group AS (
-					SELECT
-						fe.*,
-						ROW_NUMBER() OVER (
-							PARTITION BY fe.draft_group_key
-							ORDER BY fe.date DESC
-						) as rn
-					FROM folder_emails fe
-				)
-				SELECT
-					lp.id, lp.subject, lp.sender, lp.recipient, lp.date,
-					lp.read, lp.starred, lp.thread_id, lp.folder_id,
-					lp.in_reply_to, lp.email_references,
-					SUBSTR(lp.body, 1, 300) as snippet,
-					ds.thread_count, ds.thread_unread_count, ds.participants
-				FROM latest_per_group lp
-				JOIN draft_stats ds ON lp.draft_group_key = ds.draft_group_key
-				WHERE lp.rn = 1
-				ORDER BY lp.date DESC
-				LIMIT ?2 OFFSET ?3`,
-				folder, limit, offset
-			);
-
-			const rows = [...result];
-			return rows.map((row: any) => ({
-				...row,
-				read: !!row.read,
-				starred: !!row.starred,
-				thread_count: row.thread_count || 1,
-				thread_unread_count: row.thread_unread_count || 0,
-				participants: row.participants || row.sender,
-			}));
-		}
-
-		// Non-draft folders: full threading logic
 		const result = this.ctx.storage.sql.exec(
-			`WITH
-			folder_emails AS (
-				SELECT *,
-					COALESCE(thread_id, id) as raw_thread_id,
-					${NORMALIZED_SUBJECT_SQL} as normalized_subject
-				FROM emails
-				WHERE folder_id = (SELECT id FROM folders WHERE name = ?1 OR id = ?1 LIMIT 1)
-			),
-			thread_to_conversation AS (
-				SELECT
-					raw_thread_id,
-					normalized_subject,
-					CASE
-						WHEN thread_id IS NOT NULL THEN raw_thread_id
-						ELSE MIN(raw_thread_id) OVER (PARTITION BY normalized_subject)
-					END as conversation_id
-				FROM folder_emails
-				GROUP BY raw_thread_id, normalized_subject, thread_id
-			),
-			all_emails_with_conversation AS (
-				SELECT
-					e.*,
-					COALESCE(tc.conversation_id, COALESCE(e.thread_id, e.id)) as conversation_id
-				FROM emails e
-				LEFT JOIN thread_to_conversation tc
-					ON COALESCE(e.thread_id, e.id) = tc.raw_thread_id
-			),
-			conversation_stats AS (
-				SELECT
-					conversation_id,
-					COUNT(*) as thread_count,
-					SUM(CASE WHEN read = 0 THEN 1 ELSE 0 END) as thread_unread_count,
-					SUM(CASE WHEN read = 1 THEN 1 ELSE 0 END) as thread_read_count,
-					GROUP_CONCAT(DISTINCT sender) as participants,
-					SUM(CASE WHEN folder_id = (SELECT id FROM folders WHERE name = 'draft' LIMIT 1) THEN 1 ELSE 0 END) as has_draft
-				FROM all_emails_with_conversation
-				WHERE conversation_id IN (
-					SELECT DISTINCT conversation_id FROM all_emails_with_conversation
-					WHERE folder_id = (SELECT id FROM folders WHERE name = ?1 OR id = ?1 LIMIT 1)
-				)
-				GROUP BY conversation_id
-			),
-			latest_message_per_conversation AS (
-				SELECT
-					conversation_id,
-					folder_id,
-					ROW_NUMBER() OVER (PARTITION BY conversation_id ORDER BY date DESC) as rn
-				FROM all_emails_with_conversation
-			),
-			latest_in_folder AS (
-				SELECT
-					fe.*,
-					COALESCE(tc.conversation_id, fe.raw_thread_id) as conversation_id,
-					ROW_NUMBER() OVER (
-						PARTITION BY COALESCE(tc.conversation_id, fe.raw_thread_id)
-						ORDER BY fe.date DESC
-					) as rn
-				FROM folder_emails fe
-				LEFT JOIN thread_to_conversation tc
-					ON fe.raw_thread_id = tc.raw_thread_id
-			)
-			SELECT
-				lif.id, lif.subject, lif.sender, lif.recipient, lif.date,
-				lif.read, lif.starred, lif.thread_id, lif.folder_id,
-				lif.in_reply_to, lif.email_references,
-				SUBSTR(lif.body, 1, 300) as snippet,
-				cs.thread_count, cs.thread_unread_count, cs.participants,
-				CASE WHEN lmc.folder_id != (SELECT id FROM folders WHERE name = 'sent' LIMIT 1)
-					AND lmc.folder_id != (SELECT id FROM folders WHERE name = 'draft' LIMIT 1)
-					AND cs.thread_read_count > 0
-					THEN 1 ELSE 0 END as needs_reply,
-				CASE WHEN cs.has_draft > 0 THEN 1 ELSE 0 END as has_draft
-			FROM latest_in_folder lif
-			JOIN conversation_stats cs ON lif.conversation_id = cs.conversation_id
-			LEFT JOIN latest_message_per_conversation lmc
-				ON lmc.conversation_id = lif.conversation_id AND lmc.rn = 1
-			WHERE lif.rn = 1
-			ORDER BY lif.date DESC
-			LIMIT ?2 OFFSET ?3`,
-			folder, limit, offset
+			LIST_CONVERSATIONS, folder, Folders.DRAFT, Folders.SENT, limit, offset,
 		);
 
 		const rows = [...result];
@@ -391,47 +238,7 @@ export class MailboxDO extends DurableObject<Env> {
 	 * Returns the number of conversation groups, not individual emails.
 	 */
 	async countThreadedEmails(folder: string) {
-		const isDraftFolder = folder === Folders.DRAFT;
-
-		if (isDraftFolder) {
-			const row = [
-				...this.ctx.storage.sql.exec(
-					`SELECT COUNT(DISTINCT COALESCE(in_reply_to, id)) as total
-					 FROM emails
-					 WHERE folder_id = (SELECT id FROM folders WHERE name = ?1 OR id = ?1 LIMIT 1)`,
-					folder,
-				),
-			][0] as { total: number } | undefined;
-			return row?.total ?? 0;
-		}
-
-		const row = [
-			...this.ctx.storage.sql.exec(
-				`WITH
-				folder_emails AS (
-					SELECT
-						COALESCE(thread_id, id) as raw_thread_id,
-						thread_id,
-					${NORMALIZED_SUBJECT_SQL} as normalized_subject
-					FROM emails
-					WHERE folder_id = (SELECT id FROM folders WHERE name = ?1 OR id = ?1 LIMIT 1)
-				),
-				thread_to_conversation AS (
-					SELECT
-						raw_thread_id,
-						CASE
-							WHEN thread_id IS NOT NULL THEN raw_thread_id
-							WHEN normalized_subject != '' THEN MIN(raw_thread_id) OVER (PARTITION BY normalized_subject)
-							ELSE raw_thread_id
-						END as conversation_id
-					FROM folder_emails
-					GROUP BY raw_thread_id, normalized_subject, thread_id
-				)
-				SELECT COUNT(DISTINCT conversation_id) as total
-				FROM thread_to_conversation`,
-				folder,
-			),
-		][0] as { total: number } | undefined;
+		const [row] = this.ctx.storage.sql.exec<{ total: number }>(COUNT_CONVERSATIONS, folder, Folders.DRAFT);
 		return row?.total ?? 0;
 	}
 
@@ -475,14 +282,11 @@ export class MailboxDO extends DurableObject<Env> {
 
 		if (emailRows.length === 0) return [];
 
-		const emailIds = emailRows.map((e) => e.id as string);
-
-		// Batch-fetch all attachments for the thread in a single query
-		const placeholders = emailIds.map((_, i) => `?${i + 1}`).join(",");
 		const attachmentRows = [
 			...this.ctx.storage.sql.exec(
-				`SELECT * FROM attachments WHERE email_id IN (${placeholders})`,
-				...emailIds,
+				`SELECT a.* FROM attachments a JOIN emails e ON e.id = a.email_id
+				 WHERE e.thread_id = ?1`,
+				threadId,
 			),
 		] as any[];
 
@@ -527,6 +331,20 @@ export class MailboxDO extends DurableObject<Env> {
 		return this.getEmail(id);
 	}
 
+	async updateDraft(id: string, changes: DraftChanges) {
+		const predicate = and(eq(schema.emails.id, id), eq(schema.emails.folder_id, Folders.DRAFT));
+		const draft = this.db.select({ raw_headers: schema.emails.raw_headers })
+			.from(schema.emails).where(predicate).get();
+		if (!draft) return false;
+		if (Object.values(changes).every((value) => value === undefined)) return true;
+
+		this.db.update(schema.emails).set({
+			...changes,
+			raw_headers: updateDraftHeaders(draft.raw_headers, changes),
+		}).where(predicate).run();
+		return true;
+	}
+
 	async markThreadRead(threadId: string) {
 		this.ctx.storage.sql.exec(
 			`UPDATE emails SET read = 1 WHERE thread_id = ? AND read = 0`,
@@ -535,11 +353,14 @@ export class MailboxDO extends DurableObject<Env> {
 		return { threadId, markedRead: true };
 	}
 
-	async deleteEmail(id: string) {
+	async deleteEmail(id: string, expectedFolderId?: string) {
 		const email = this.db
 			.select({ id: schema.emails.id })
 			.from(schema.emails)
-			.where(eq(schema.emails.id, id))
+			.where(and(
+				eq(schema.emails.id, id),
+				expectedFolderId === undefined ? undefined : eq(schema.emails.folder_id, expectedFolderId),
+			))
 			.get();
 
 		if (!email) return null;
@@ -641,13 +462,12 @@ export class MailboxDO extends DurableObject<Env> {
 
 		if (!folder) return false;
 
-		this.db
-			.update(schema.emails)
+		const moved = this.db.update(schema.emails)
 			.set({ folder_id: folderId })
 			.where(eq(schema.emails.id, id))
-			.run();
-
-		return true;
+			.returning({ id: schema.emails.id })
+			.get();
+		return !!moved;
 	}
 
 	// ── Search (raw SQL — dynamic condition builder) ───────────────
@@ -690,7 +510,9 @@ export class MailboxDO extends DurableObject<Env> {
 		if (date_end) { const p = addParam(date_end); conditions.push(`${prefix}date <= ${p}`); }
 		if (is_read !== undefined) { const p = addParam(is_read ? 1 : 0); conditions.push(`${prefix}read = ${p}`); }
 		if (is_starred !== undefined) { const p = addParam(is_starred ? 1 : 0); conditions.push(`${prefix}starred = ${p}`); }
-		if (has_attachment) { conditions.push(`${prefix}id IN (SELECT DISTINCT email_id FROM attachments)`); }
+		if (has_attachment !== undefined) {
+			conditions.push(`${prefix}id ${has_attachment ? "IN" : "NOT IN"} (SELECT email_id FROM attachments)`);
+		}
 
 		return { conditions, params };
 	}
@@ -740,6 +562,15 @@ export class MailboxDO extends DurableObject<Env> {
 
 	// ── Threading helpers (raw SQL) ────────────────────────────────
 
+	async findThreadByMessageIds(ids: string[]): Promise<string | null> {
+		if (ids.length === 0) return null;
+		const [match] = this.ctx.storage.sql.exec<{ thread_id: string }>(
+			FIND_REFERENCED_THREAD,
+			JSON.stringify(ids),
+		);
+		return match?.thread_id ?? null;
+	}
+
 	async findThreadBySubject(subject: string, senderAddress?: string): Promise<string | null> {
 		const normalized = subject
 			.replace(/^(?:(?:re|fwd?|fw|aw|wg|r[eé]f|sv)\s*:\s*)+/i, "")
@@ -755,7 +586,7 @@ export class MailboxDO extends DurableObject<Env> {
 			 FROM emails
 			 WHERE thread_id IS NOT NULL
 			   AND thread_id != id
-			   AND date >= datetime('now', '-7 days')
+			   AND julianday(date) >= julianday('now', '-7 days')
 			 GROUP BY thread_id
 			 ORDER BY MAX(date) DESC
 			 LIMIT 50`,
@@ -773,8 +604,8 @@ export class MailboxDO extends DurableObject<Env> {
 			if (normalizedSender) {
 				const threadSenders = String((row as any).senders || "");
 				const threadRecipients = String((row as any).recipients || "");
-				const allParticipants = `${threadSenders},${threadRecipients}`;
-				if (!allParticipants.includes(normalizedSender)) {
+				const participants = `${threadSenders},${threadRecipients}`.split(",").map((address) => address.trim());
+				if (!participants.includes(normalizedSender)) {
 					continue;
 				}
 			}
@@ -795,7 +626,7 @@ export class MailboxDO extends DurableObject<Env> {
 		const hourRow = [...this.ctx.storage.sql.exec(
 			`SELECT COUNT(*) as cnt FROM emails
 			 WHERE folder_id = ?1
-			   AND date >= datetime('now', '-1 hour')`,
+			   AND julianday(date) >= julianday('now', '-1 hour')`,
 			Folders.SENT,
 		)][0] as { cnt: number } | undefined;
 
@@ -806,7 +637,7 @@ export class MailboxDO extends DurableObject<Env> {
 		const dayRow = [...this.ctx.storage.sql.exec(
 			`SELECT COUNT(*) as cnt FROM emails
 			 WHERE folder_id = ?1
-			   AND date >= datetime('now', '-1 day')`,
+			   AND julianday(date) >= julianday('now', '-1 day')`,
 			Folders.SENT,
 		)][0] as { cnt: number } | undefined;
 
@@ -842,32 +673,34 @@ export class MailboxDO extends DurableObject<Env> {
 		const folderId = folderRow.id;
 		const isSent = folderId === Folders.SENT;
 
-		// Sent emails are always read — the sender obviously knows what they wrote.
-		// This prevents sent replies from inflating thread_unread_count.
-		this.db
-			.insert(schema.emails)
-			.values({
-				id: email.id,
-				folder_id: folderId,
-				subject: email.subject,
-				sender: email.sender,
-				recipient: email.recipient,
-				cc: email.cc ?? null,
-				bcc: email.bcc ?? null,
-				date: email.date,
-				read: isSent ? 1 : (email.read ? 1 : 0),
-				starred: email.starred ? 1 : 0,
-				body: email.body,
-				in_reply_to: email.in_reply_to ?? null,
-				email_references: email.email_references ?? null,
-				thread_id: email.thread_id ?? null,
-				message_id: email.message_id ?? null,
-				raw_headers: email.raw_headers ?? null,
-			})
-			.run();
+		this.ctx.storage.transactionSync(() => {
+			// Sent emails are always read — the sender obviously knows what they wrote.
+			// This prevents sent replies from inflating thread_unread_count.
+			this.db
+				.insert(schema.emails)
+				.values({
+					id: email.id,
+					folder_id: folderId,
+					subject: email.subject,
+					sender: email.sender,
+					recipient: email.recipient,
+					cc: email.cc ?? null,
+					bcc: email.bcc ?? null,
+					date: email.date,
+					read: isSent ? 1 : (email.read ? 1 : 0),
+					starred: email.starred ? 1 : 0,
+					body: email.body,
+					in_reply_to: email.in_reply_to ?? null,
+					email_references: email.email_references ?? null,
+					thread_id: email.thread_id ?? email.id,
+					message_id: email.message_id ?? null,
+					raw_headers: email.raw_headers ?? null,
+				})
+				.run();
 
-		if (attachments.length > 0) {
-			this.db.insert(schema.attachments).values(attachments).run();
-		}
+			for (const attachment of attachments) {
+				this.db.insert(schema.attachments).values(attachment).run();
+			}
+		});
 	}
 }

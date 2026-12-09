@@ -21,14 +21,11 @@ export class ApiError extends Error {
 async function request<T>(
 	url: string,
 	options: RequestInit = {},
+	timeoutMs: number | null = REQUEST_TIMEOUT_MS,
 ): Promise<T> {
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-	// Combine caller signal (e.g. TanStack Query abort) with our timeout signal
-	const signal = options.signal
-		? AbortSignal.any([options.signal, controller.signal])
-		: controller.signal;
+	const timeout = timeoutMs === null ? undefined : setTimeout(() => controller.abort(), timeoutMs);
+	const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
 
 	try {
 		const res = await fetch(url, {
@@ -74,6 +71,18 @@ function post<T>(url: string, body?: unknown, opts?: { signal?: AbortSignal }) {
 	});
 }
 
+async function deliverEmail(url: string, email: unknown): Promise<SendEmailResult> {
+	const body = JSON.stringify(email);
+	try {
+		// The provider may still be accepting the message when a normal API read would time out.
+		const result = await request<SendEmailResult>(url, { method: "POST", body }, null);
+		if (result?.status === "sent" && result.id) return result;
+	} catch (error) {
+		if (error instanceof ApiError) throw error;
+	}
+	throw new Error("Delivery could not be confirmed. Check Sent before sending again.");
+}
+
 function put<T>(url: string, body?: unknown) {
 	return request<T>(url, {
 		method: "PUT",
@@ -86,6 +95,12 @@ function del<T>(url: string) {
 }
 
 // ---------- Typed response shapes ----------
+
+export interface SendEmailResult {
+	id: string;
+	status: "sent";
+	warning?: string;
+}
 
 interface EmailListResponse {
 	emails: Email[];
@@ -114,7 +129,7 @@ const api = {
 	listEmails: (mailboxId: string, params: Record<string, string>, opts?: { signal?: AbortSignal }) =>
 		get<EmailListResponse | Email[]>(`/api/v1/mailboxes/${mailboxId}/emails`, { params, signal: opts?.signal }),
 	sendEmail: (mailboxId: string, email: unknown) =>
-		post<void>(`/api/v1/mailboxes/${mailboxId}/emails`, email),
+		deliverEmail(`/api/v1/mailboxes/${mailboxId}/emails`, email),
 	getEmail: (mailboxId: string, id: string, opts?: { signal?: AbortSignal }) =>
 		get<Email>(`/api/v1/mailboxes/${mailboxId}/emails/${id}`, { signal: opts?.signal }),
 	updateEmail: (mailboxId: string, id: string, data: unknown) =>
@@ -129,6 +144,8 @@ const api = {
 		post<void>(`/api/v1/mailboxes/${mailboxId}/threads/${threadId}/read`),
 	getAttachment: (mailboxId: string, emailId: string, attachmentId: string) =>
 		get<Blob>(`/api/v1/mailboxes/${mailboxId}/emails/${emailId}/attachments/${attachmentId}`, { responseType: "blob" }),
+	deleteDraft: (mailboxId: string, id: string) =>
+		del<void>(`/api/v1/mailboxes/${mailboxId}/drafts/${id}`),
 	saveDraft: (
 		mailboxId: string,
 		draft: {
@@ -141,11 +158,11 @@ const api = {
 			thread_id?: string;
 			draft_id?: string;
 		},
-	) => post<{ draft_id: string }>(`/api/v1/mailboxes/${mailboxId}/drafts`, draft),
+	) => post<{ id: string }>(`/api/v1/mailboxes/${mailboxId}/drafts`, draft),
 	replyToEmail: (mailboxId: string, emailId: string, email: unknown) =>
-		post<void>(`/api/v1/mailboxes/${mailboxId}/emails/${emailId}/reply`, email),
+		deliverEmail(`/api/v1/mailboxes/${mailboxId}/emails/${emailId}/reply`, email),
 	forwardEmail: (mailboxId: string, emailId: string, email: unknown) =>
-		post<void>(`/api/v1/mailboxes/${mailboxId}/emails/${emailId}/forward`, email),
+		deliverEmail(`/api/v1/mailboxes/${mailboxId}/emails/${emailId}/forward`, email),
 
 	// Folders
 	listFolders: (mailboxId: string) =>
@@ -161,5 +178,18 @@ const api = {
 	searchEmails: (mailboxId: string, params: Record<string, string>) =>
 		get<EmailListResponse | Email[]>(`/api/v1/mailboxes/${mailboxId}/search`, { params }),
 };
+
+/** An accepted email must never be presented as a failed send. */
+export async function finishEmailSend(mailboxId: string, result: SendEmailResult, draftId?: string) {
+	if (result.warning) return result.warning;
+	if (draftId) {
+		try {
+			await api.deleteDraft(mailboxId, draftId);
+		} catch {
+			return "Email sent. The saved draft could not be removed.";
+		}
+	}
+	return "Email sent!";
+}
 
 export default api;

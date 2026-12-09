@@ -109,6 +109,8 @@ export function formatFromHeader(
 export function buildOutboundRawHeaders(options: {
 	from: string | { email: string; name: string };
 	to: string | string[];
+	cc?: string | string[];
+	bcc?: string | string[];
 	subject: string;
 	date: string;
 	messageId?: string;
@@ -121,6 +123,8 @@ export function buildOutboundRawHeaders(options: {
 			key: "to",
 			value: Array.isArray(options.to) ? options.to.join(", ") : options.to,
 		},
+		...(options.cc ? [{ key: "cc", value: Array.isArray(options.cc) ? options.cc.join(", ") : options.cc }] : []),
+		...(options.bcc ? [{ key: "bcc", value: Array.isArray(options.bcc) ? options.bcc.join(", ") : options.bcc }] : []),
 		{ key: "subject", value: options.subject },
 		{ key: "date", value: options.date },
 		...(options.messageId
@@ -168,26 +172,14 @@ export class SenderValidationError extends Error {
 	}
 }
 
-// ── Message ID ─────────────────────────────────────────────────────
-
-/**
- * Generate an internal UUID and a proper RFC 2822 Message-ID.
- */
-export function generateMessageId(fromDomain: string): {
-	messageId: string;
-	outgoingMessageId: string;
-} {
-	const messageId = crypto.randomUUID();
-	const outgoingMessageId = `${messageId}@${fromDomain}`;
-	return { messageId, outgoingMessageId };
-}
-
 // ── Threading ──────────────────────────────────────────────────────
 
 /**
  * Build the References chain and In-Reply-To from an original email.
  */
-export function buildReferencesChain(original: EmailFull): {
+type ThreadHeaders = Pick<EmailFull, "id" | "message_id" | "email_references" | "thread_id" | "folder_id" | "in_reply_to">;
+
+export function buildReferencesChain(original: ThreadHeaders): {
 	originalMsgId: string;
 	references: string[];
 	threadId: string;
@@ -196,7 +188,8 @@ export function buildReferencesChain(original: EmailFull): {
 	let existingRefs: string[] = [];
 	if (original.email_references) {
 		try {
-			existingRefs = JSON.parse(original.email_references);
+			const parsed: unknown = JSON.parse(original.email_references);
+			if (Array.isArray(parsed)) existingRefs = parsed.filter((ref) => typeof ref === "string");
 		} catch {
 			// Malformed JSON in email_references — treat as empty
 		}
@@ -229,10 +222,10 @@ export function buildThreadingHeaders(
  */
 export async function resolveOriginalEmail(
 	stub: DurableObjectStub<MailboxDO>,
-	email: EmailFull,
-): Promise<EmailFull> {
+	email: ThreadHeaders,
+): Promise<ThreadHeaders> {
 	if (email.folder_id === Folders.DRAFT && email.in_reply_to) {
-		const realOriginal = (await stub.getEmail(email.in_reply_to)) as EmailFull | null;
+		const realOriginal = await stub.getEmail(email.in_reply_to);
 		if (realOriginal) return realOriginal;
 	}
 	return email;

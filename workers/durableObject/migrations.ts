@@ -168,4 +168,36 @@ export const mailboxMigrations: Migration[] = [
             CREATE INDEX IF NOT EXISTS idx_emails_folder_date ON emails(folder_id, date DESC);
         `,
 	},
+	{
+		name: "9_backfill_legacy_threads",
+		sql: `
+			-- Only messages without a stored thread participate in subject
+			-- grouping. An explicit thread can share a subject by coincidence.
+			WITH legacy AS MATERIALIZED (
+				SELECT id, folder_id, LOWER(TRIM(
+					REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+						LOWER(subject),
+						'aw: ', ''), 'wg: ', ''), 'réf: ', ''), 'sv: ', ''),
+						're: ', ''), 'fwd: ', ''), 'fw: ', '')
+				)) AS normalized_subject
+				FROM emails WHERE thread_id IS NULL
+			), legacy_threads AS MATERIALIZED (
+				SELECT id, CASE
+					WHEN folder_id != 'draft' AND normalized_subject != '' THEN
+						MIN(id) OVER (PARTITION BY folder_id, normalized_subject)
+					ELSE id
+				END AS conversation_id
+				FROM legacy
+			)
+			-- A reply in any folder may already use a legacy member's
+			-- message ID as its thread ID. Move it with the parent.
+			UPDATE emails SET thread_id = legacy_threads.conversation_id
+			FROM legacy_threads
+			WHERE COALESCE(emails.thread_id, emails.id) = legacy_threads.id
+			  AND emails.thread_id IS NOT legacy_threads.conversation_id;
+
+			CREATE INDEX idx_emails_message_id ON emails(message_id);
+			CREATE INDEX idx_attachments_email_id ON attachments(email_id);
+		`,
+	},
 ];

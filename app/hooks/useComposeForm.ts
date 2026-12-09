@@ -14,7 +14,7 @@ import {
 	stripHtml,
 	toEmailListValue,
 } from "~/lib/utils";
-import { useDeleteEmail, useForwardEmail, useReplyToEmail, useSaveDraft, useSendEmail } from "~/queries/emails";
+import { useFinishEmailSend, useForwardEmail, useReplyToEmail, useSaveDraft, useSendEmail } from "~/queries/emails";
 import { useMailbox } from "~/queries/mailboxes";
 import { useUIStore } from "~/hooks/useUIStore";
 
@@ -170,7 +170,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const saveDraftMutation = useSaveDraft();
 	const replyMutation = useReplyToEmail();
 	const forwardMutation = useForwardEmail();
-	const deleteEmailMutation = useDeleteEmail();
+	const finishEmailSend = useFinishEmailSend();
 
 	const [to, setTo] = useState("");
 	const [cc, setCc] = useState("");
@@ -182,6 +182,8 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	const [isSavingDraft, setIsSavingDraft] = useState(false);
 	const [isSending, setIsSending] = useState(false);
 	const lastInitializedOptionsRef = useRef<typeof composeOptions | null>(null);
+	const busy = useRef(false);
+	const savedDraftId = useRef(composeOptions.draftEmail?.id);
 	const isDraftEdit = !!composeOptions.draftEmail;
 
 	const formTitle = useMemo(() => {
@@ -194,6 +196,7 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	useEffect(() => {
 		if (lastInitializedOptionsRef.current === composeOptions) return;
 		lastInitializedOptionsRef.current = composeOptions;
+		savedDraftId.current = composeOptions.draftEmail?.id;
 
 		const initialFields = buildInitialComposeFields(
 			composeOptions,
@@ -210,18 +213,27 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 	}, [composeOptions, currentMailbox?.email, sigBlock]);
 
 	const handleSaveDraft = async () => {
-		if (!mailboxId || isSending) return; setIsSavingDraft(true); setError(null);
+		if (!mailboxId || busy.current) return;
+		busy.current = true;
+		setIsSavingDraft(true);
+		setError(null);
 		try {
-			await saveDraftMutation.mutateAsync({ mailboxId, draft: {
+			const reply = composeOptions.mode === "reply" || composeOptions.mode === "reply-all"
+				? composeOptions.originalEmail
+				: undefined;
+			const saved = await saveDraftMutation.mutateAsync({ mailboxId, draft: {
 				to,
 				cc: cc || undefined,
 				bcc: bcc || undefined,
 				subject,
 				body,
-				in_reply_to: composeOptions.originalEmail?.id || composeOptions.draftEmail?.in_reply_to || undefined,
-				thread_id: composeOptions.originalEmail?.thread_id || composeOptions.draftEmail?.thread_id || undefined,
-				draft_id: composeOptions.draftEmail?.id || undefined,
+				in_reply_to: reply?.id || composeOptions.draftEmail?.in_reply_to || undefined,
+				thread_id: reply?.thread_id || composeOptions.draftEmail?.thread_id || undefined,
+				draft_id: savedDraftId.current,
 			} });
+			if (lastInitializedOptionsRef.current === composeOptions) {
+				savedDraftId.current = saved.id;
+			}
 			toastManager.add({ title: "Draft saved!" });
 		}
 		catch (err: unknown) {
@@ -229,11 +241,13 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			setError(message);
 			toastManager.add({ title: message, variant: "error" });
 		}
-		finally { setIsSavingDraft(false); }
+		finally { busy.current = false; setIsSavingDraft(false); }
 	};
 
 	const handleSend = async (e: FormEvent, onClose: () => void) => {
-		e.preventDefault(); if (isSending) return; setError(null);
+		e.preventDefault();
+		if (busy.current) return;
+		setError(null);
 		if (!currentMailbox || !mailboxId) { setError("No mailbox selected."); return; }
 		const toRecipients = splitEmailList(to);
 		if (toRecipients.length === 0) { setError("Add at least one recipient."); return; }
@@ -249,17 +263,24 @@ export function useComposeForm(mailboxId?: string, _folder?: string) {
 			html: body,
 			text: htmlToPlainText(body),
 		};
-		const draftId = composeOptions.draftEmail?.id; const mode = composeOptions.mode; const originalId = composeOptions.originalEmail?.id || composeOptions.draftEmail?.in_reply_to;
+		const draftId = savedDraftId.current;
+		const mode = composeOptions.mode;
+		const originalId = composeOptions.originalEmail?.id || composeOptions.draftEmail?.in_reply_to;
+		busy.current = true;
 		setIsSending(true); toastManager.add({ title: "Sending email..." });
 		try {
-			if ((mode === "reply" || mode === "reply-all") && originalId) await replyMutation.mutateAsync({ mailboxId, emailId: originalId, email: emailData });
-			else if (mode === "forward" && originalId) await forwardMutation.mutateAsync({ mailboxId, emailId: originalId, email: emailData });
-			else await sendEmailMutation.mutateAsync({ mailboxId, email: emailData });
-			if (draftId) deleteEmailMutation.mutate({ mailboxId, id: draftId });
-			toastManager.add({ title: "Email sent!" });
-			onClose();
+			let result;
+			if ((mode === "reply" || mode === "reply-all") && originalId) {
+				result = await replyMutation.mutateAsync({ mailboxId, emailId: originalId, email: emailData });
+			} else if (mode === "forward" && originalId) {
+				result = await forwardMutation.mutateAsync({ mailboxId, emailId: originalId, email: emailData });
+			} else {
+				result = await sendEmailMutation.mutateAsync({ mailboxId, email: emailData });
+			}
+			await finishEmailSend(mailboxId, result, draftId);
+			if (useUIStore.getState().composeOptions === composeOptions) onClose();
 		} catch (err: unknown) { const message = (err instanceof Error ? err.message : null) || "Failed to send email."; setError(message); toastManager.add({ title: message, variant: "error" }); }
-		finally { setIsSending(false); }
+		finally { busy.current = false; setIsSending(false); }
 	};
 
 	return { to, setTo, cc, setCc, bcc, setBcc, showCcBcc, setShowCcBcc, subject, setSubject, body, setBody, error, setError, isSavingDraft, isSending, formTitle, handleSaveDraft, handleSend, closeCompose, closePanel };

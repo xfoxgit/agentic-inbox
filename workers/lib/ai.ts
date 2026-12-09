@@ -40,14 +40,7 @@ export async function isPromptInjection(ai: Ai, bodyHtml: string | null | undefi
 			},
 		)) as { response?: string };
 
-		const result = (response?.response || "NO").trim().toUpperCase();
-		
-		if (result.includes("YES")) {
-			console.warn("Prompt injection detected in incoming email, blocking auto-draft");
-			return true;
-		}
-		
-		return false;
+		return response?.response?.trim().toUpperCase() !== "NO";
 	} catch (e) {
 		console.error("Prompt injection scanner failed, skipping auto-draft:", (e as Error).message);
 		// Fail closed: treat scanner failures as potential injection to avoid
