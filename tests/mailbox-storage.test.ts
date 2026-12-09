@@ -63,6 +63,37 @@ test("legacy mail uses the same thread in pagination, details and later replies"
 	}
 });
 
+test("backfill keeps sent replies and drafts with their legacy parent across folders", () => {
+	const db = new DatabaseSync(":memory:");
+	try {
+		const index = mailboxMigrations.findIndex((m) => m.name === "9_backfill_legacy_threads");
+		for (const migration of mailboxMigrations.slice(0, index)) db.exec(migration.sql);
+		const insert = db.prepare("INSERT INTO emails (id, folder_id, subject, thread_id) VALUES (?, ?, ?, ?)");
+		insert.run("a", "inbox", "Topic", null);
+		insert.run("b", "inbox", "Re: Topic", null);
+		insert.run("c", "sent", "Reply", "b");
+		insert.run("d", "draft", "Follow up", "b");
+		// The explicit conversation and its replies share the same subject
+		// in Inbox. Its ID also sorts before either legacy message ID.
+		insert.run("0", "inbox", "Topic", "0");
+		insert.run("e", "sent", "Re: Topic", "0");
+		// An explicit message whose row ID is a thread key is not a legacy alias.
+		insert.run("f", "archive", "Forward", "c");
+
+		db.exec(mailboxMigrations[index].sql);
+		assert.deepEqual(
+			db.prepare("SELECT id, thread_id FROM emails ORDER BY id").all().map((r) => [r.id, r.thread_id]),
+			[["0", "0"], ["a", "a"], ["b", "a"], ["c", "a"], ["d", "a"], ["e", "0"], ["f", "c"]],
+		);
+		const inbox = db.prepare(LIST_CONVERSATIONS).all({ 1: "inbox", 2: "draft", 3: "sent", 4: 25, 5: 0 });
+		const legacy = inbox.find((email) => email.thread_id === "a");
+		assert.equal(legacy?.thread_count, 4);
+		assert.equal(legacy?.has_draft, 1);
+	} finally {
+		db.close();
+	}
+});
+
 test("draft header edits preserve the original From and Date and support clearing recipients", () => {
 	const original = JSON.stringify([
 		{ key: "from", value: "A <a@example.com>" },
