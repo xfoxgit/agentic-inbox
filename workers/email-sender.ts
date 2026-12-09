@@ -68,5 +68,6 @@ export async function sendEmail(
 	}
 
 	const result = await binding.send(message as any);
-	return { messageId: result.messageId };
+	// Threading headers add their own angle brackets.
+	return { messageId: result.messageId.trim().replace(/^<(.+)>$/, "$1") };
 }

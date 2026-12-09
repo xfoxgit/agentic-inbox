@@ -24,12 +24,12 @@ import {
 	resolveFromIdentity,
 	textToHtml,
 	listMailboxes,
-	generateMessageId,
 	buildReferencesChain,
 	buildThreadingHeaders,
 } from "./email-helpers";
 import { verifyDraft } from "./ai";
 import { sendEmail } from "../email-sender";
+import { deleteStoredAttachments } from "./attachments";
 import { Folders } from "../../shared/folders";
 import type { Env } from "../types";
 
@@ -154,16 +154,15 @@ export async function toolDraftReply(
 
 	// Get the original email for thread_id and quoted text
 	const original = (await stub.getEmail(params.originalEmailId)) as EmailFull | null;
-	const threadId = original?.thread_id || params.originalEmailId;
+	if (!original) return { error: "Original email not found" };
+	const threadId = original.thread_id || original.id;
 
 	// Append quoted original message
-	const quotedBlock = original
-		? buildQuotedReplyBlock({
-				date: original.date,
-				sender: original.sender || params.to,
-				body: original.body ?? undefined,
-			})
-		: "";
+	const quotedBlock = buildQuotedReplyBlock({
+		date: original.date,
+		sender: original.sender || params.to,
+		body: original.body ?? undefined,
+	});
 	const bodyHtml = processedBody + quotedBlock;
 
 	const now = new Date().toISOString();
@@ -310,53 +309,23 @@ export async function toolUpdateDraft(
 > {
 	const stub = getMailboxStub(env, mailboxId);
 
-	const oldDraft = (await stub.getEmail(params.draftId)) as EmailFull | null;
-	if (!oldDraft) {
-		return { error: "Draft not found" };
+	let body = params.bodyHtml;
+	if (body?.trim()) {
+		body = await verifyDraft(env.AI, body);
+		if (!body) {
+			return { error: "Draft verification failed — keeping existing draft unchanged. Please try again." };
+		}
 	}
-
-	// Verify the body BEFORE deleting the old draft to prevent data loss
-	const newDraftId = crypto.randomUUID();
-	const rawBody = params.bodyHtml ?? oldDraft.body ?? "";
-	const verifiedBody = await verifyDraft(env.AI, rawBody);
-
-	if (!verifiedBody) {
-		return { error: "Draft verification failed — keeping existing draft unchanged. Please try again." };
-	}
-
-	await stub.deleteEmail(params.draftId);
-	const now = new Date().toISOString();
-	const from = await resolveFromIdentity(env, mailboxId);
-	const draftTo = params.to ?? oldDraft.recipient;
-
-	await stub.createEmail(
-		Folders.DRAFT,
-		{
-			id: newDraftId,
-			subject: params.subject ?? oldDraft.subject,
-			sender: mailboxId.toLowerCase(),
-			recipient: draftTo.toLowerCase(),
-			date: now,
-			body: verifiedBody,
-			in_reply_to: oldDraft.in_reply_to || null,
-			email_references: oldDraft.email_references || null,
-			thread_id: oldDraft.thread_id || newDraftId,
-			raw_headers: buildOutboundRawHeaders({
-				from,
-				to: draftTo,
-				subject: params.subject ?? oldDraft.subject,
-				date: now,
-				...(oldDraft.in_reply_to
-					? { inReplyTo: oldDraft.in_reply_to }
-					: {}),
-			}),
-		},
-		[],
-	);
+	const updated = await stub.updateDraft(params.draftId, {
+		subject: params.subject,
+		recipient: params.to?.toLowerCase(),
+		body,
+	});
+	if (!updated) return { error: "Draft not found" };
 
 	return {
 		status: "draft_updated",
-		newDraftId,
+		newDraftId: params.draftId,
 		oldDraftId: params.draftId,
 		message: "Draft updated in Drafts folder.",
 	};
@@ -371,7 +340,8 @@ export async function toolMarkEmailRead(
 	read: boolean,
 ) {
 	const stub = getMailboxStub(env, mailboxId);
-	await stub.updateEmail(emailId, { read });
+	const email = await stub.updateEmail(emailId, { read });
+	if (!email) return { error: "Email not found", emailId };
 	return { status: "updated", emailId, read };
 }
 
@@ -399,14 +369,9 @@ export async function toolDiscardDraft(
 	draftId: string,
 ) {
 	const stub = getMailboxStub(env, mailboxId);
-	const email = (await stub.getEmail(draftId)) as { folder_id?: string } | null;
-	if (!email) {
-		return { error: "Draft not found" };
-	}
-	if (email.folder_id !== Folders.DRAFT) {
-		return { error: "Cannot discard: email is not a draft" };
-	}
-	await stub.deleteEmail(draftId);
+	const attachments = await stub.deleteEmail(draftId, Folders.DRAFT);
+	if (attachments === null) return { error: "Draft not found" };
+	await deleteStoredAttachments(env.BUCKET, draftId, attachments);
 	return { status: "discarded", draftId };
 }
 
@@ -418,11 +383,29 @@ export async function toolDeleteEmail(
 	emailId: string,
 ) {
 	const stub = getMailboxStub(env, mailboxId);
-	const result = await stub.deleteEmail(emailId);
-	if (result === null) {
+	const attachments = await stub.deleteEmail(emailId);
+	if (attachments === null) {
 		return { error: "Email not found", emailId };
 	}
+	await deleteStoredAttachments(env.BUCKET, emailId, attachments);
 	return { status: "deleted", emailId };
+}
+
+type SentResult = { status: "sent"; messageId: string; message: string; warning?: string };
+
+async function archiveSent(
+	stub: ReturnType<typeof getMailboxStub>,
+	record: Parameters<typeof stub.createEmail>[1],
+	message: string,
+): Promise<SentResult> {
+	const result: SentResult = { status: "sent", messageId: record.id, message };
+	try {
+		await stub.createEmail(Folders.SENT, record, []);
+	} catch (error) {
+		console.error("Could not archive accepted email", record.id, error);
+		result.warning = "Delivery was accepted, but the copy could not be saved to Sent.";
+	}
+	return result;
 }
 
 // ── send_reply ─────────────────────────────────────────────────────
@@ -437,7 +420,7 @@ export async function toolSendReply(
 		bodyHtml: string;
 	},
 ): Promise<
-	| { status: "sent"; messageId: string; message: string }
+	| SentResult
 	| { error: string }
 > {
 	const stub = getMailboxStub(env, mailboxId);
@@ -456,7 +439,8 @@ export async function toolSendReply(
 	const { originalMsgId, references, threadId } = buildReferencesChain(originalEmail);
 	const fromDomain = mailboxId.split("@")[1];
 	if (!fromDomain) throw new Error("Invalid mailbox email address");
-	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
+	const messageId = crypto.randomUUID();
+	let outgoingMessageId: string;
 
 	// Verify and append quoted original message
 	const sanitizedBody = await verifyDraft(env.AI, params.bodyHtml);
@@ -476,20 +460,21 @@ export async function toolSendReply(
 	const now = new Date().toISOString();
 
 	try {
-		await sendEmail(env.EMAIL, {
+		const delivery = await sendEmail(env.EMAIL, {
 			to: params.to,
 			from,
 			subject: params.subject,
 			html: fullBodyHtml,
 			headers: buildThreadingHeaders(originalMsgId, references),
 		});
+		outgoingMessageId = delivery.messageId;
 	} catch (e) {
 		console.error("Email send failed:", (e as Error).message);
 		return { error: `Failed to send reply: ${(e as Error).message}` };
 	}
 
-	await stub.createEmail(
-		Folders.SENT,
+	return archiveSent(
+		stub,
 		{
 			id: messageId,
 			subject: params.subject,
@@ -512,10 +497,8 @@ export async function toolSendReply(
 				references,
 			}),
 		},
-		[],
+		`Reply sent to ${params.to}`,
 	);
-
-	return { status: "sent", messageId, message: `Reply sent to ${params.to}` };
 }
 
 // ── send_email ─────────────────────────────────────────────────────
@@ -529,7 +512,7 @@ export async function toolSendEmail(
 		bodyHtml: string;
 	},
 ): Promise<
-	| { status: "sent"; messageId: string; message: string }
+	| SentResult
 	| { error: string }
 > {
 	const stub = getMailboxStub(env, mailboxId);
@@ -542,7 +525,8 @@ export async function toolSendEmail(
 
 	const fromDomain = mailboxId.split("@")[1];
 	if (!fromDomain) throw new Error("Invalid mailbox email address");
-	const { messageId, outgoingMessageId } = generateMessageId(fromDomain);
+	const messageId = crypto.randomUUID();
+	let outgoingMessageId: string;
 
 	const sanitizedBody = await verifyDraft(env.AI, params.bodyHtml);
 	if (!sanitizedBody) {
@@ -554,19 +538,20 @@ export async function toolSendEmail(
 	const now = new Date().toISOString();
 
 	try {
-		await sendEmail(env.EMAIL, {
+		const delivery = await sendEmail(env.EMAIL, {
 			to: params.to,
 			from,
 			subject: params.subject,
 			html: sanitizedBody,
 		});
+		outgoingMessageId = delivery.messageId;
 	} catch (e) {
 		console.error("Email send failed:", (e as Error).message);
 		return { error: `Failed to send email: ${(e as Error).message}` };
 	}
 
-	await stub.createEmail(
-		Folders.SENT,
+	return archiveSent(
+		stub,
 		{
 			id: messageId,
 			subject: params.subject,
@@ -586,8 +571,6 @@ export async function toolSendEmail(
 				messageId: outgoingMessageId,
 			}),
 		},
-		[],
+		`Email sent to ${params.to}`,
 	);
-
-	return { status: "sent", messageId, message: `Email sent to ${params.to}` };
 }

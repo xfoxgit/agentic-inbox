@@ -168,4 +168,30 @@ export const mailboxMigrations: Migration[] = [
             CREATE INDEX IF NOT EXISTS idx_emails_folder_date ON emails(folder_id, date DESC);
         `,
 	},
+	{
+		name: "9_backfill_legacy_threads",
+		sql: `
+			WITH candidates AS MATERIALIZED (
+				SELECT id, folder_id, thread_id, LOWER(TRIM(
+					REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
+						LOWER(subject),
+						'aw: ', ''), 'wg: ', ''), 'réf: ', ''), 'sv: ', ''),
+						're: ', ''), 'fwd: ', ''), 'fw: ', '')
+				)) AS normalized_subject
+				FROM emails
+			), grouped AS MATERIALIZED (
+				SELECT id, CASE
+					WHEN folder_id != 'draft' AND normalized_subject != '' THEN
+						MIN(COALESCE(thread_id, id)) OVER (PARTITION BY folder_id, normalized_subject)
+					ELSE id
+				END AS conversation_id
+				FROM candidates
+			)
+			UPDATE emails SET thread_id = grouped.conversation_id
+			FROM grouped WHERE emails.id = grouped.id AND emails.thread_id IS NULL;
+
+			CREATE INDEX idx_emails_message_id ON emails(message_id);
+			CREATE INDEX idx_attachments_email_id ON attachments(email_id);
+		`,
+	},
 ];

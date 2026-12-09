@@ -2,8 +2,9 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 //     https://opensource.org/licenses/Apache-2.0
 
+import { useKumoToastManager } from "@cloudflare/kumo";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import api from "~/services/api";
+import api, { finishEmailSend, type SendEmailResult } from "~/services/api";
 import type { Email } from "~/types";
 import { queryKeys } from "./keys";
 
@@ -93,10 +94,11 @@ export function useThreadReplies(
 
 // ---------- Mutations ----------
 
-/** Invalidate both the email list and folder counts after any email mutation. */
+/** Refresh mailbox views after a message or its folder membership changes. */
 function useInvalidateEmailData() {
 	const qc = useQueryClient();
 	return (mailboxId: string) => {
+		qc.invalidateQueries({ queryKey: ["search", mailboxId] });
 		qc.invalidateQueries({ queryKey: ["emails", mailboxId] });
 		qc.invalidateQueries({
 			queryKey: queryKeys.folders.list(mailboxId),
@@ -118,6 +120,7 @@ export function useSendEmail() {
 
 export function useUpdateEmail() {
 	const qc = useQueryClient();
+	const invalidate = useInvalidateEmailData();
 	return useMutation({
 		mutationFn: ({
 			mailboxId,
@@ -177,30 +180,19 @@ export function useUpdateEmail() {
 				qc.setQueryData(context.detailKey, context.prevDetail);
 			}
 		},
-		onSettled: (_data, _err, { mailboxId }) => {
-			// Always refetch to ensure server truth
-			qc.invalidateQueries({ queryKey: ["emails", mailboxId] });
-			qc.invalidateQueries({
-				queryKey: queryKeys.folders.list(mailboxId),
-			});
-		},
+		onSettled: (_data, _err, { mailboxId }) => invalidate(mailboxId),
 	});
 }
 
 export function useMarkThreadRead() {
-	const qc = useQueryClient();
+	const invalidate = useInvalidateEmailData();
 	return useMutation({
 		mutationFn: ({
 			mailboxId,
 			threadId,
 		}: { mailboxId: string; threadId: string }) =>
 			api.markThreadRead(mailboxId, threadId),
-		onSuccess: (_data, { mailboxId }) => {
-			qc.invalidateQueries({ queryKey: ["emails", mailboxId] });
-			qc.invalidateQueries({
-				queryKey: queryKeys.folders.list(mailboxId),
-			});
-		},
+		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
 	});
 }
 
@@ -214,6 +206,24 @@ export function useDeleteEmail() {
 			api.deleteEmail(mailboxId, id),
 		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
 	});
+}
+
+export function useDeleteDraft() {
+	const invalidate = useInvalidateEmailData();
+	return useMutation({
+		mutationFn: ({ mailboxId, id }: { mailboxId: string; id: string }) => api.deleteDraft(mailboxId, id),
+		onSuccess: (_data, { mailboxId }) => invalidate(mailboxId),
+	});
+}
+
+export function useFinishEmailSend() {
+	const invalidate = useInvalidateEmailData();
+	const toast = useKumoToastManager();
+	return async (mailboxId: string, result: SendEmailResult, draftId?: string) => {
+		const title = await finishEmailSend(mailboxId, result, draftId);
+		if (draftId) invalidate(mailboxId);
+		toast.add({ title });
+	};
 }
 
 export function useMoveEmail() {

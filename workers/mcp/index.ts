@@ -396,7 +396,7 @@ export class EmailMCP extends McpAgent<Env> {
 				const denied = await verifyMailbox(mailboxId);
 				if (denied) return denied;
 				const result = await toolMarkEmailRead(env, mailboxId, emailId, read);
-				return mcpText(result);
+				return mcpResult(result);
 			},
 		);
 
